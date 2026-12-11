@@ -5110,6 +5110,8 @@ mod tests {
         assert!(!dst.is_null());
         let wrap = m.wrap(dst.cast(), 1 << 16).expect("shadow wrap");
         let tv = crate::descriptor::metal::test_live_shadow(at as u64, wrap.handle);
+        // Ignore any refresh due to activation: the copy must dirty the view.
+        let _ = crate::descriptor::metal::take_dirty_shadow_typed();
         let footprint = PlacedFootprint { offset: 0, format: 28, width: 64, height: 64, depth: 1, row_pitch: 256 };
         let mut r = Recording::default();
         assert!(r.copy_region(&CopyLocation::placed(buf, footprint), [0; 3], &CopyLocation::whole(tex), None));
@@ -5150,6 +5152,8 @@ mod tests {
         assert!(!dst.is_null());
         let wrap = m.wrap(dst.cast(), 1 << 16).expect("shadow wrap");
         let tv = crate::descriptor::metal::test_live_shadow(at as u64, wrap.handle);
+        // Ignore any refresh due to activation: the copy must dirty the view.
+        let _ = crate::descriptor::metal::take_dirty_shadow_typed();
         let footprint = PlacedFootprint { offset: 0, format: 28, width: 256, height: 128, depth: 1, row_pitch: 1024 };
         let mut download = Recording::default();
         assert!(download.copy_region(&CopyLocation::placed(buf, footprint), [0; 3], &CopyLocation::whole(tex), None));
