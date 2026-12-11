@@ -265,8 +265,11 @@ impl Segment {
     pub(crate) fn finish_downloads(&self) {
         for d in &self.buffer_downloads {
             if d.len > 0 {
-                let _writing = crate::watch::writing(d.dst_va as usize, d.len);
-                crate::host::copy_mapped(d.dst_va as *mut u8, d.src_ptr, d.len, true);
+                {
+                    let _writing = crate::watch::writing(d.dst_va as usize, d.len);
+                    crate::host::copy_mapped(d.dst_va as *mut u8, d.src_ptr, d.len, true);
+                }
+                crate::descriptor::metal::mark_shadows_dirty_range(d.dst_va, d.len as u64);
             }
         }
         for &(at, len) in &self.gpu_writes {
@@ -5128,6 +5131,54 @@ mod tests {
         crate::object::release_ref(tex);
         assert_eq!(errors_after, errors_before, "the GPU must finish without errors");
         assert_eq!(got, vec![0x5a; 64], "the downloaded bytes must reach the shadow");
+    }
+
+    /// A staged texture download invalidates its shadow when the CPU copy completes.
+    #[test]
+    fn staged_texture_download_refreshes_overlapping_shadow() {
+        use windows_sys::Win32::System::Memory::{VirtualAlloc, VirtualFree, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE};
+        let Some(m) = crate::metal::metal() else { panic!("Metal bridge required") };
+        let errors_before = m.errors();
+        let tex = test_texture(256, 128, 28, 1);
+        let (source, _) = texture_memory(tex).expect("texture memory");
+        unsafe { std::slice::from_raw_parts_mut(source.cast_mut(), 256 * 128 * 4) }.fill(0x5a);
+        let buf = test_buffer(2 << 16);
+        let (at, _) = buffer_bytes(buf).expect("buffer memory");
+        // Wrap only the first half, forcing a staged download across the boundary.
+        crate::metal::memory::wrap(at as usize, 1 << 16);
+        let dst = unsafe { VirtualAlloc(std::ptr::null(), 1 << 16, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
+        assert!(!dst.is_null());
+        let wrap = m.wrap(dst.cast(), 1 << 16).expect("shadow wrap");
+        let tv = crate::descriptor::metal::test_live_shadow(at as u64, wrap.handle);
+        let footprint = PlacedFootprint { offset: 0, format: 28, width: 256, height: 128, depth: 1, row_pitch: 1024 };
+        let mut download = Recording::default();
+        assert!(download.copy_region(&CopyLocation::placed(buf, footprint), [0; 3], &CopyLocation::whole(tex), None));
+        assert_eq!(download.current.buffer_downloads.len(), 1, "the staged path must run");
+        download.close();
+        for seg in &download.done {
+            let serial = m.submit_words(seg.stream.words()).expect("submit download");
+            assert!(m.wait(serial, std::time::Duration::from_secs(5)) >= serial);
+            seg.finish_downloads();
+        }
+        let mut reader = Recording::default();
+        reader.sync_dirty_shadows();
+        reader.close();
+        for seg in &reader.done {
+            let serial = m.submit_words(seg.stream.words()).expect("submit refresh");
+            assert!(m.wait(serial, std::time::Duration::from_secs(5)) >= serial);
+        }
+        let got = unsafe { std::slice::from_raw_parts(dst.cast::<u8>(), 64) }.to_vec();
+        let errors_after = m.errors();
+        drop((download, reader));
+        crate::descriptor::metal::test_remove_live_shadow(&tv);
+        drop(tv);
+        crate::metal::memory::unwrap(at as usize, 0);
+        m.release(wrap.handle);
+        unsafe { VirtualFree(dst, 0, MEM_RELEASE) };
+        crate::object::release_ref(buf);
+        crate::object::release_ref(tex);
+        assert_eq!(errors_after, errors_before, "the GPU must finish without errors");
+        assert_eq!(got, vec![0x5a; 64], "completed staged bytes must reach the shadow");
     }
 
     #[test]
