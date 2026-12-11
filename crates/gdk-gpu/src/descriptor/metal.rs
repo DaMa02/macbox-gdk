@@ -3068,6 +3068,8 @@ fn live_shadow_add(tv: Arc<TypedView>) {
     if let Some((_, count)) = map.get_mut(&id) {
         *count = count.saturating_add(1);
     } else {
+        // Writes while no slot referenced this cached shadow were not tracked.
+        sh.dirty.store(true, Ordering::Release);
         map.insert(id, (tv, 1));
         LIVE_SHADOW_COUNT.fetch_add(1, Ordering::Release);
     }
@@ -4712,6 +4714,59 @@ mod tests {
         unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) };
     }
 
+    /// A cached shadow may miss GPU writes while it has no live heap slots.
+    #[test]
+    fn reactivated_cached_shadow_refreshes_writes_made_while_unbound() {
+        let Some(m) = crate::metal::metal() else { panic!("Metal bridge required") };
+        let errors_before = m.errors();
+        let at = unsafe { VirtualAlloc(std::ptr::null(), 1 << 16, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as u64;
+        assert_ne!(at, 0);
+        crate::metal::memory::wrap(at as usize, 1 << 16);
+        pages::name_buffer(at, 1 << 16);
+        let mut desc = [0u32; 10];
+        (desc[0], desc[1], desc[4], desc[6]) = (42, 1, 1, 16);
+        let mut meta = SlotMeta::default();
+        let entry = buffer_view(at, 1 << 16, Some(&desc), false, &mut meta);
+        assert_ne!(entry.view, 0);
+        let tv = meta.typed_view.take().expect("typed view");
+        let sh = tv.shadow.as_ref().expect("unaligned buffer uses shadow");
+        let heap = MetalHeap::new(false, 8).expect("heap");
+        heap.set_typed_slot(0, Some(Arc::clone(&tv)));
+        let _ = take_dirty_shadow_typed();
+        heap.set_typed_slot(0, None);
+        let place = crate::metal::memory::translate(at + 4, 64).expect("source");
+        let mut write = crate::metal::Stream::default();
+        write.fill(place.handle, place.offset, 64, 0x5a);
+        mark_shadows_dirty_range(at + 4, 64);
+        let serial = m.submit(&mut write).expect("submit write");
+        assert!(m.wait(serial, std::time::Duration::from_secs(5)) >= serial);
+        heap.set_typed_slot(0, Some(Arc::clone(&tv)));
+        let dirty = take_dirty_shadow_typed();
+        let out = m.new_buffer(1 << 16).expect("output");
+        let mut read = crate::metal::Stream::default();
+        for view in &dirty {
+            if Arc::ptr_eq(view, &tv) && let Some(shadow) = view.shadow.as_ref() {
+                read.shadow_sync((place.handle, place.offset), 0, 0, shadow.dst_buf, shadow.dst_offset, shadow.count, shadow.widen_w);
+            }
+        }
+        read.barrier();
+        read.copy((sh.dst_buf, sh.dst_offset), (out.handle, 0), 64);
+        let serial = m.submit(&mut read).expect("submit read");
+        assert!(m.wait(serial, std::time::Duration::from_secs(5)) >= serial);
+        let got = unsafe { std::slice::from_raw_parts(out.cpu as *const u8, 64) }.to_vec();
+        let errors_after = m.errors();
+        drop(dirty);
+        heap.set_typed_slot(0, None);
+        drop(heap);
+        drop(tv);
+        pages::buffer_released(at, 1 << 16);
+        crate::metal::memory::unwrap(at as usize, 0);
+        m.release(out.handle);
+        unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) };
+        assert_eq!(errors_after, errors_before, "the GPU must finish without errors");
+        assert_eq!(got, vec![0x5a; 64], "the rebound shadow must contain the GPU write");
+    }
+
     #[test]
     fn shadow_uav_range_gating_dirties_only_overlapping_shadows() {
         let s1 = Arc::new(TypedView {
@@ -4750,6 +4805,12 @@ mod tests {
         });
         live_shadow_add(Arc::clone(&s1));
         live_shadow_add(Arc::clone(&s2));
+        // First activation schedules a refresh; start the gating check clean.
+        let _ = take_dirty_shadow_typed();
+        // Another slot for an already live shadow does not schedule another refresh.
+        live_shadow_add(Arc::clone(&s1));
+        assert!(take_dirty_shadow_typed().is_empty());
+        live_shadow_sub(&s1);
         // With no live buffer UAVs, UAV dirtying touches nothing.
         mark_shadows_dirty_uav();
         assert!(take_dirty_shadow_typed().is_empty());
